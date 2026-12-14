@@ -24,6 +24,13 @@ def _cone(c, t):
 
 def encode(c, t, value):
     """CNF clauses (lists of +/- variable ids) satisfiable iff node t can take `value`."""
+    return _encode(c, t, value)[0]
+
+
+def _encode(c, t, value):
+    """Like encode, but also returns the node->variable map so a model can be read back
+    as an input vector. var[u] is the SAT variable for circuit node u (only the cone's
+    primary inputs matter for a witness; interior vars are Tseitin helpers)."""
     nodes = sorted(_cone(c, t))
     var = {u: i + 1 for i, u in enumerate(nodes)}
     nv = len(nodes)
@@ -58,10 +65,10 @@ def encode(c, t, value):
         else:
             cl += [[-o, base], [o, -base]]
     cl.append([var[t] if value else -var[t]])
-    return cl
+    return cl, var
 
 
-def solve(cl, limit=300000):
+def solve(cl, limit=300000, want_model=False):
     occ = {}
     for i, c in enumerate(cl):
         for lit in c:
@@ -126,11 +133,32 @@ def solve(cl, limit=300000):
             return False
         assign[abs(u)] = u > 0
     try:
-        return propagate(list(units)) and dpll()
+        sat = propagate(list(units)) and dpll()
     except (TimeoutError, RecursionError):
         return None
+    if want_model:
+        # free (never-assigned) vars default False: a True result means every clause is
+        # already satisfied by the assigned literals, so free vars are don't-cares.
+        return dict(assign) if sat else False
+    return sat
 
 
 def can_fire(c, t, value, limit=300000):
     """True if some input sets node t to `value` (bool/0/1); False if none can; None if undecided."""
     return solve(encode(c, t, bool(value)), limit)
+
+
+def witness(c, t, value, limit=300000):
+    """A reproducing stimulus for node t taking `value`.
+
+    Returns {primary-input node index: bool} -- an input vector that, simulated, drives node t
+    to `value` -- or None if no such input exists (unsatisfiable) or the search was undecided.
+    This is the concrete, replayable evidence an assurance claim needs: the detector says *where*
+    to look, this says *what input* makes the suspect node fire so the harness can re-observe it.
+    """
+    cl, var = _encode(c, t, bool(value))
+    model = solve(cl, limit, want_model=True)
+    if not isinstance(model, dict):
+        return None
+    return {u: bool(model.get(var[u], False))
+            for u in var if c.types[u] == C.PI or not c.fanins[u]}
