@@ -1,0 +1,52 @@
+"""Joint synthesis keeps the function, the registers and usable labels."""
+import numpy as np
+import pytest
+
+from ghostgate import circuit as C
+from ghostgate import registers as RG
+from ghostgate import resynth as R
+from ghostgate import seqtrojan as S
+
+pytestmark = pytest.mark.skipif(not R.available(), reason="yosys not installed")
+
+
+def make(seed, trojan=True):
+    rng = np.random.default_rng(seed)
+    c = S.add_benign(rng, RG.invent(C.random_circuit(rng, 40, 400), rng))
+    return S.insert(rng, c)[0] if trojan else c
+
+
+def test_same_function(tmp_path):
+    import os, subprocess
+    for seed in range(8):
+        c = make(seed)
+        (tmp_path / "d.v").write_text(R.verilog(c))
+        subprocess.run(["yosys", "-q", "-p", R.SCRIPT], cwd=tmp_path, check=True)
+        new, origin = R._read(os.path.join(tmp_path, "d.json"), c)
+        rng = np.random.default_rng(0)
+        base = {i: rng.random(1024) < 0.5 for i in range(c.n) if c.types[i] == C.PI}
+        a, b = C.simulate(c, 1024, inputs=base), C.simulate(new, 1024, inputs={i: base[o] for i, o in origin.items()})
+        assert {i for i in range(new.n) if new.types[i] == C.PI} == set(origin)
+        d_old, checked = dict(c.regs), 0
+        for q, d in new.regs:
+            assert (b[d] == a[d_old[origin[q]]]).all()
+            checked += 1
+        assert checked >= len(c.regs) // 2
+
+
+def test_labels_follow_the_trojan():
+    kept = 0
+    for seed in range(20):
+        c = make(seed)
+        n = R.resynth(c, np.random.default_rng(seed))
+        if n is None:
+            continue
+        kept += 1
+        k_old, k_new = sum(c.labels), sum(n.labels)
+        assert 0.2 * k_old <= k_new <= 2.5 * k_old + 5, (seed, k_old, k_new)
+    assert kept >= 17
+
+
+def test_clean_stays_clean():
+    for seed in range(5):
+        assert not any(R.resynth(make(seed, False), np.random.default_rng(0)).labels)
