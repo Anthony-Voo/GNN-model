@@ -10,7 +10,7 @@ def host(seed=0, gates=400):
 
 
 def test_every_combination_is_live_and_labelled():
-    for ti, t in enumerate(S.TRIGGERS):
+    for ti, t in enumerate(S.ALL_TRIGGERS):
         for pi, p in enumerate(S.PAYLOADS):
             for seed in range(4):
                 rng = np.random.default_rng(1000 * ti + 10 * pi + seed)
@@ -20,7 +20,7 @@ def test_every_combination_is_live_and_labelled():
                 tc, info = r
                 tc.topo_order()  # raises on a combinational loop
                 assert tc.labels[:c.n] == [0] * c.n and all(tc.labels[c.n:])
-                assert S.observable(tc, info, rng)
+                assert S.observable(tc, info, rng, share=0.002)
                 assert info.regs or info.pins
 
 
@@ -78,7 +78,7 @@ def test_counter_really_counts_to_its_trigger():
 
 def test_sequence_triggers_fire_when_driven():
     """fsm / event / flag: search for the host inputs that show their pattern, then watch them fire."""
-    for t in ("fsm", "event", "flag"):
+    for t in ("fsm", "event", "flag"):  # (a 32-bit "write" cannot be found by guessing: see below)
         hits = 0
         for seed in range(12):
             rng = np.random.default_rng(seed)
@@ -97,6 +97,31 @@ def test_sequence_triggers_fire_when_driven():
                 best = int(score.argmax())
                 st = {q: bool(nxt[i, best]) for i, q in enumerate(q_d)}
         assert hits >= 10, (t, hits)
+
+
+def test_default_trojans_obey_the_competition_rules():
+    for seed in range(150):
+        rng = np.random.default_rng(seed)
+        c = host(seed % 5, 1500)
+        tc, info = S.insert(rng, c)
+        new_inputs = {i for i in range(c.n, tc.n) if tc.types[i] == C.PI}
+        assert new_inputs == {q for q, _ in info.regs}, "new port"
+        assert not info.pins and tc.n - c.n - len(info.regs) <= S.MAX_GATES
+        assert len([o for o in tc.outputs if o not in {d for _, d in info.regs}]) <= len(c.outputs)
+
+
+def test_write_trigger_fires_on_its_value_and_not_before():
+    quiet = 0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        c = host(seed, 300)
+        tc, info = S.insert(rng, c, trigger="write", payload="force")
+        d0 = info.regs[0][1]
+        from ghostgate.sat import can_fire  # some input really shows the value
+        assert can_fire(tc, d0, True) is True
+        fired, _ = run(tc, info, 60, rng)
+        quiet += not any(fired)
+    assert quiet >= 15  # only the 8-bit ones may be hit by chance
 
 
 def test_benign_logic_is_never_labelled():

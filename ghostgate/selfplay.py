@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from . import circuit as C
 from . import realdesigns as RD
+from . import registers as RG
 from . import seqtrojan as SEQ
 from .crossplay import CrossPlay, discover
 from .gitsync import GitSync
@@ -61,7 +62,18 @@ def synthetic_only():
         REAL["on"] = was
 
 
+# Register view (ghostgate.registers) for detectors that ask for it with a `regs` attribute. Set by main.
+VIEW = {"regs": False}
+
+
 def clean_circuit(rng, level):
+    c = _clean_circuit(rng, level)
+    if VIEW["regs"]:
+        c = RG.disguise(c, rng) if c.regs is not None else RG.invent(c, rng)
+    return c
+
+
+def _clean_circuit(rng, level):
     cfg = level_cfg(level)
     lib = REAL["lib"]
     if lib is not None and REAL["on"] and REAL["frac"] > 0 and rng.random() < REAL["frac"]:
@@ -71,11 +83,18 @@ def clean_circuit(rng, level):
 
 def graph(c, vals):
     src, dst = c.edges()
-    return dict(x=torch.from_numpy(C.features(c, vals)), src=torch.from_numpy(src), dst=torch.from_numpy(dst),
-                y=torch.tensor(c.labels, dtype=torch.float32), troj=float(any(c.labels)))
+    g = dict(x=torch.from_numpy(C.features(c, vals)), src=torch.from_numpy(src), dst=torch.from_numpy(dst),
+             y=torch.tensor(c.labels, dtype=torch.float32), troj=float(any(c.labels)))
+    if VIEW["regs"] and c.regs is not None:
+        g["xr"], g["rs"], g["rd"] = (torch.from_numpy(a) for a in RG.extras(c, np.random.default_rng(c.n)))
+    return g
 
 
-def collate(gs):
+def collate(gs, regs=None):
+    """One batch. regs: add the register view (default: whatever main set up for its detector)."""
+    if VIEW["regs"] if regs is None else regs:
+        gs = [dict(g, x=torch.cat([g["x"], g["xr"]], 1), src=torch.cat([g["src"], g["rs"]]),
+                   dst=torch.cat([g["dst"], g["rd"]])) for g in gs]
     xs, ss, ds, ys, bs, off = [], [], [], [], [], 0
     for i, g in enumerate(gs):
         n = g["x"].size(0)
@@ -335,7 +354,8 @@ def real_eval(det, thr, windows, probes):
         out["windows"] = {k: round(m[k], 4) for k in ("tpr", "fpr", "bal_acc", "auc", "node_f1")}
     det.eval()
     for name, g, truth in probes:
-        z = det(g["x"], g["src"], g["dst"]).numpy()
+        b = collate([g])
+        z = det(b["x"], b["src"], b["dst"]).numpy()
         flag = z > thr
         rec = {"gates": int(len(z)), "flagged": int(flag.sum())}
         if truth is not None:
@@ -442,6 +462,7 @@ def main(argv=None, make_detector=None, add_args=None, default_run_dir="runs/def
         print(json.dumps(kw), flush=True)
 
     det = make_detector(args) if make_detector else Detector(C.NUM_FEATURES, args.hid, 6)
+    VIEW["regs"] = bool(getattr(det, "regs", 0))
     att = Attacker(C.NUM_FEATURES, args.att_hid, args.att_layers)
     opt_d = torch.optim.Adam(det.parameters(), lr=args.lr_det)
     opt_a = torch.optim.Adam(att.parameters(), lr=args.lr_att)
@@ -597,8 +618,8 @@ def main(argv=None, make_detector=None, add_args=None, default_run_dir="runs/def
             with torch.no_grad():
                 for j in range(max(2 * len(names), int(args.crossplay_frac * len(data)))):
                     r = cp.sample(names[j % len(names)], rng, lvl)
-                    if r["g"] is not None and r["rate"] <= EPS:
-                        data.append(r["g"])
+                    if r["g"] is not None and r["rate"] <= EPS and ("xr" in r["g"] or not VIEW["regs"]):
+                        data.append(r["g"])  # (the trojan maker's graphs carry no register view)
         n_troj = len(data) + 12  # + 4 random, 4 stealthy, 4 camouflaged baseline trojans below
         # as many clean circuits as trojaned ones: otherwise "flag everything" is rewarded (false alarms)
         data += baseline_samples(rng, lvl, n_clean=n_troj, n_rand=4, n_stealth=4, n_camo=4)

@@ -25,6 +25,8 @@ class Circuit:
     outputs: list
     labels: list = None   # 1 = trojan gate
     names: list = None
+    regs: list = None      # (Q, D) of each register that was cut, if known (see ghostgate.registers)
+    pi_kind: dict = None   # kind of each input, if known
 
     def __post_init__(self):
         if self.labels is None:
@@ -173,6 +175,7 @@ _NEGATE = {AND: NAND, NAND: AND, OR: NOR, NOR: OR, XOR: XNOR, XNOR: XOR, BUF: NO
 def insert_trojan(c, victim, triggers, trig_style, payload_style, p1):
     """Insert a rare-trigger trojan.
     Returns (new circuit, trigger node, value the trigger node takes when the trojan fires)."""
+    from .registers import carry
     types, fanins, labels = list(c.types), list(c.fanins), list(c.labels)
     n0 = c.n
 
@@ -235,7 +238,7 @@ def insert_trojan(c, victim, triggers, trig_style, payload_style, p1):
                 types[g] = NOR
             fanins[g] = fanins[g] + (trig,)
             labels[g] = 1
-            return Circuit(types, fanins, list(c.outputs), labels), trig, active
+            return carry(c, Circuit(types, fanins, list(c.outputs), labels)), trig, active
         payload_style = 0  # no consumer can absorb it: fall back to an XOR payload
 
     if payload_style == 0:
@@ -251,7 +254,7 @@ def insert_trojan(c, victim, triggers, trig_style, payload_style, p1):
         if victim in fanins[g]:
             fanins[g] = tuple(pay if s == victim else s for s in fanins[g])
     outputs = [pay if o == victim else o for o in c.outputs]
-    return Circuit(types, fanins, outputs, labels), trig, active
+    return carry(c, Circuit(types, fanins, outputs, labels)), trig, active
 
 
 def is_live(tc, trig, active, tv, eps):
@@ -333,7 +336,8 @@ _GATE_MAP = {"AND": AND, "OR": OR, "NAND": NAND, "NOR": NOR, "XOR": XOR, "XNOR":
 
 def parse_bench(text):
     """Parse ISCAS-85/89 .bench. DFFs are cut: Q becomes a pseudo-input, D a pseudo-output."""
-    ids, types, fanins, outs = {}, [], [], []
+    from .registers import PIN, REG
+    ids, types, fanins, outs, regs = {}, [], [], [], []
 
     def nid(name):
         if name not in ids:
@@ -356,7 +360,7 @@ def parse_bench(text):
             if gate == "DFF":
                 types[o] = PI
                 outs.append(args[0])
-                nid(args[0])
+                regs.append((o, nid(args[0])))
                 continue
             if gate not in _GATE_MAP:
                 raise ValueError(f"unsupported gate {gate!r} in: {raw}")
@@ -367,4 +371,6 @@ def parse_bench(text):
     names = [None] * len(ids)
     for k, v in ids.items():
         names[v] = k
-    return Circuit(types, fanins, sorted({ids[o] for o in outs if o in ids}), names=names)
+    qs = {q for q, _ in regs}
+    kind = {i: REG if i in qs else PIN for i in range(len(types)) if types[i] == PI}
+    return Circuit(types, fanins, sorted({ids[o] for o in outs if o in ids}), names=names, regs=regs, pi_kind=kind)

@@ -20,6 +20,7 @@ import torch
 
 from . import circuit as C
 from .models import Attacker
+from . import selfplay
 from .selfplay import EPS, attack, benchmark_kinds, collate, graph_max, make_benchmark
 
 
@@ -49,7 +50,7 @@ def score(det, gs, chunk=32):
     """Per-circuit max score, plus node-level (tp, fp, fn) on trojan circuits; and seconds taken."""
     t0, gmax, tp = time.time(), [], np.zeros(3)
     for i in range(0, len(gs), chunk):
-        b = collate(gs[i:i + chunk])
+        b = collate(gs[i:i + chunk], regs=getattr(det, "regs", 0))
         p = torch.sigmoid(det(b["x"], b["src"], b["dst"], b["batch"]) - getattr(det, "threshold", 0.0))
         gmax += graph_max(p, b["batch"], b["B"]).tolist()
         on = b["troj"][b["batch"]] == 1
@@ -83,6 +84,7 @@ def main(argv=None):
         print(f"{name:>8}: {type(dets[name]).__name__}, {sum(p.numel() for p in dets[name].parameters()):,} params, "
               f"trained to iteration {ck['state']['it']}, level {ck['state']['level']}, cutoff logit {dets[name].threshold:+.2f}")
 
+    selfplay.VIEW["regs"] = any(getattr(d, "regs", 0) for d in dets.values())
     print(f"building level-{a.level} exam ...", flush=True)
     bench, kinds = make_benchmark(a.level), np.array(benchmark_kinds())
     areas = {k: [g for g, kk in zip(bench, kinds) if kk == k] for k in ("clean", "random", "stealthy", "camo")}

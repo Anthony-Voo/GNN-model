@@ -21,6 +21,7 @@ import os
 import numpy as np
 
 from . import circuit as C
+from .registers import CUT
 
 FORWARD = 0.25  # chance a grown gate also pulls in the gates that read it (else only its inputs)
 
@@ -141,4 +142,12 @@ def cut(c, fo, region):
                if g in outs or not fo[g] or any(r not in inside for r in fo[g])]
     if not outputs:
         outputs = [idx[region[-1]]]
-    return C.Circuit(types, fanins, outputs)
+    if c.regs is None:
+        return C.Circuit(types, fanins, outputs)
+    # a register keeps its link when its next-state logic is inside the window; other wires that enter are
+    # what they were in the design (register, pin) or plain cut wires
+    where = {**idx, **ext}
+    regs = [(ext[q], where[d]) for q, d in c.regs if q in ext and d in where]
+    linked_d = {d for _, d in regs}
+    outputs += sorted(linked_d - set(outputs))
+    return C.Circuit(types, fanins, outputs, regs=regs, pi_kind={i: c.pi_kind.get(s, CUT) for s, i in ext.items()})

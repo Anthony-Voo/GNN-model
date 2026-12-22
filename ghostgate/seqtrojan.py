@@ -12,10 +12,16 @@ primary input and its next-state net D is an extra output.
             event    counts consecutive cycles in which some nets show a pattern
             fsm      steps through states on two different patterns
             flag     one register, set (and usually kept) once a pattern is seen
-            pin      an extra input
+            write    a wide word (8-32 bits) takes one secret value, once or several times in a row, optionally
+                     followed by a second pattern: "two writes of 0xA5A5_5A5A to CTRL, then a read"
+            pin      an extra input (only with ports=True)
   payloads  flip     invert one net                    force    hold 1-8 nets at 0 or 1
             scramble XOR a word with a constant        swap     replace a word with other nets
-            leak     copy a word into new registers, or gate it onto new outputs
+            leak     put internal nets on existing outputs (with ports=True also: copy a word into new
+                     registers, or gate it onto new outputs)
+
+By default a trojan follows the GhostGate rules: no new ports, and at most MAX_GATES added gates (0.5% of a
+50,000-cell netlist). ports=True lifts both, which is what many published benchmarks need.
 
 Every trojan is live by construction and checked: patterns are read off a simulated input vector, so they
 do occur, and `insert` confirms that firing changes something observable. The trigger net depends only on
@@ -29,8 +35,11 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .circuit import AND, BUF, NAND, NOR, NOT, OR, PI, XNOR, XOR, Circuit, fanout_cone, simulate, victim_candidates
+from .registers import PIN, REG
 
-TRIGGERS = ("counter", "event", "fsm", "flag", "pin")
+TRIGGERS = ("counter", "event", "fsm", "flag", "write")      # what the rules allow
+ALL_TRIGGERS = TRIGGERS + ("pin",)
+MAX_GATES = 250
 PAYLOADS = ("flip", "force", "scramble", "swap", "leak")
 BENIGN = ("counter", "timeout", "fsm", "capture", "reset")
 MAX_PATTERN_RATE = 0.01  # a trojan's pattern may show up on at most this share of random vectors
@@ -57,6 +66,8 @@ class _Build:
         self.types, self.fanins, self.labels = list(c.types), list(c.fanins), list(c.labels)
         self.outputs, self.names = list(c.outputs), list(c.names) if c.names else None
         self.regs, self.pins = [], []
+        self.host_regs = None if c.regs is None else list(c.regs)
+        self.pi_kind = None if c.regs is None else dict(c.pi_kind)
         self.style = rng.dirichlet(np.ones(3))
         self.width = int(rng.integers(2, 4))    # gates of at most 2 or 3 inputs
         self._inv, self._const = {}, {}
@@ -138,11 +149,23 @@ class _Build:
         for g in range(self.n0):
             if victim in self.fanins[g]:
                 self.fanins[g] = tuple(new if s == victim else s for s in self.fanins[g])
-        self.outputs = [new if o == victim else o for o in self.outputs]
+        self.output(victim, new)
+
+    def output(self, old, new):
+        """Outputs and host registers that took `old` now take `new`."""
+        self.outputs = [new if o == old else o for o in self.outputs]
+        if self.host_regs is not None:
+            self.host_regs = [(q, new if d == old else d) for q, d in self.host_regs]
 
     def done(self):
         assert all(d is not None for _, d in self.regs)
-        return Circuit(self.types, self.fanins, list(dict.fromkeys(self.outputs)), self.labels, self.names)
+        c = Circuit(self.types, self.fanins, list(dict.fromkeys(self.outputs)), self.labels, self.names)
+        if self.host_regs is not None:
+            c.regs = self.host_regs + [tuple(r) for r in self.regs]
+            c.pi_kind = dict(self.pi_kind)
+            c.pi_kind.update({q: REG for q, _ in self.regs})
+            c.pi_kind.update({p: PIN for p in range(self.n0, len(self.types)) if self.types[p] == PI and p not in c.pi_kind})
+        return c
 
 
 def _pattern(rng, vals, lo, hi, max_rate, tries=30):
@@ -175,7 +198,7 @@ def _word_size(rng, n, top=64):
     return int(min(2 ** rng.uniform(1, np.log2(top)), max(2, n // 12)))
 
 
-def _trigger(rng, b, vals, kind):
+def _trigger(rng, b, c, vals, kind, ports):
     """-> (trigger net, fire values, idle values) or None"""
     fire, idle = {}, {}
 
@@ -195,7 +218,7 @@ def _trigger(rng, b, vals, kind):
             p = vals.mean(1)
             en = int(rng.choice(np.flatnonzero((p > 0.02) & (p < 0.98))))
         clear = None
-        if rng.random() < 0.4:
+        if ports and rng.random() < 0.4:
             clear = b.inp()
             b.pins.append(clear)
             fire[clear] = idle[clear] = False
@@ -226,6 +249,33 @@ def _trigger(rng, b, vals, kind):
         fire.update({s0: True, s1: True})
         idle.update({s0: False, s1: False})
         t = in3
+    elif kind == "write":
+        # a word is a run of neighbouring inputs / registers, or failing that of any nets
+        p1, wide = vals.mean(1), int(rng.choice([8, 12, 16, 24, 32]))
+        pool = np.array([i for i in range(c.n) if c.types[i] == PI and 0.02 < p1[i] < 0.98])
+        if len(pool) < wide:
+            pool = np.flatnonzero((p1 > 0.02) & (p1 < 0.98))
+        if len(pool) < wide:
+            return None
+        s = int(rng.integers(len(pool) - wide + 1))
+        nets = [int(n) for n in pool[s:s + wide]]
+        bits = vals[nets, int(rng.integers(vals.shape[1]))]
+        hit = b.match(nets, bits)
+        times = int(rng.integers(1, 4))
+        qs = [b.reg() for _ in range(times)]            # shift register: the value came 1, 2, 3 times
+        chain = rng.random() < 0.5                      # any other value in between starts over
+        for i, q in enumerate(qs):
+            prev = hit if i == 0 else b.all_([qs[i - 1], hit])
+            b.drive(q, prev if chain else b.any_([q, prev]))
+            fire[q], idle[q] = True, False
+        t = qs[-1]
+        if rng.random() < 0.5:                          # ... then something else happens
+            second = _pattern(rng, vals, 2, 8, 0.3)
+            if second is not None:
+                q = b.reg()
+                b.drive(q, b.any_([q, b.all_([t, b.match(*second)])]))
+                fire[q], idle[q] = True, False
+                t = q
     else:  # flag
         pat = _pattern(rng, vals, 4, 16, MAX_PATTERN_RATE)
         if pat is None:
@@ -242,7 +292,7 @@ def _trigger(rng, b, vals, kind):
     return t, fire, idle
 
 
-def _payload(rng, b, c, vals, t, kind):
+def _payload(rng, b, c, vals, t, kind, ports):
     """-> list of victims, or None"""
     pool = np.flatnonzero(victim_candidates(c))
     if len(pool) < 4:
@@ -251,8 +301,8 @@ def _payload(rng, b, c, vals, t, kind):
         vs = [int(rng.choice(pool))]
         b.rewire(vs[0], b.xor(vs[0], t))
     elif kind == "force":
-        vs = _word(rng, pool, int(rng.integers(1, 9)))
-        one = rng.random() < 0.4
+        vs = _word(rng, pool, 1 if rng.random() < 0.5 else int(rng.integers(2, 9)))  # often one enable bit
+        one = rng.random() < 0.5
         for v in vs:
             b.rewire(v, b.any_([v, t]) if one else b.all_([v, b.inv(t)]))
     elif kind == "scramble":
@@ -269,6 +319,14 @@ def _payload(rng, b, c, vals, t, kind):
             return None
         for v, s in zip(vs, _word(rng, src, len(vs))):
             b.rewire(v, b.mux(t, s, v))
+    elif not ports:  # leak through outputs that are already there
+        outs = [o for o in c.outputs if c.types[o] != PI]
+        if not outs:
+            return None
+        vs = _word(rng, outs, int(rng.integers(1, 17)))
+        src = _word(rng, np.arange(c.n), len(vs))
+        for o, x in zip(vs, src):                       # only the output changes, so no loop is possible
+            b.output(o, b.mux(t, x, o) if rng.random() < 0.7 else b.xor(o, b.all_([t, x])))
     else:  # leak
         vs = _word(rng, np.arange(c.n), _word_size(rng, c.n))
         to_regs = rng.random() < 0.6
@@ -281,8 +339,9 @@ def _payload(rng, b, c, vals, t, kind):
     return vs
 
 
-def observable(tc, info, rng, n_vectors=256):
-    """Does firing change any output or next state, apart from the trigger's own registers?"""
+def observable(tc, info, rng, n_vectors=1024, share=0.01):
+    """Does firing change some output or next state, apart from the trigger's own registers, on at least
+    `share` of random inputs?"""
     base = {i: rng.random(n_vectors) < 0.5 for i in range(tc.n) if tc.types[i] == PI}
     vec = lambda d: {**base, **{k: np.full(n_vectors, v) for k, v in d.items()}}
     on, off = (simulate(tc, n_vectors, inputs=vec(d)) for d in (info.fire, info.idle))
@@ -290,24 +349,27 @@ def observable(tc, info, rng, n_vectors=256):
         return False
     own = {d for q, d in info.regs if q in info.fire}
     outs = [o for o in tc.outputs if o not in own]
-    return bool((on[outs] != off[outs]).any())
+    return bool((on[outs] != off[outs]).any(0).mean() >= share)
 
 
-def insert(rng, c, vals=None, trigger=None, payload=None, tries=20):
+def insert(rng, c, vals=None, trigger=None, payload=None, tries=20, ports=False):
     """One register- or pin-triggered trojan in circuit c -> (circuit, Info), or None.
-    Trojan gates, registers and pins are labelled 1."""
+    Trojan gates, registers and pins are labelled 1. ports: see the module docstring."""
+    ports = ports or trigger == "pin"
     vals = simulate(c, rng=rng) if vals is None else vals
     for _ in range(tries):
         b = _Build(rng, c, 1)
-        tk = trigger or str(rng.choice(TRIGGERS))
+        tk = trigger or str(rng.choice(ALL_TRIGGERS if ports else TRIGGERS))
         pk = payload or str(rng.choice(PAYLOADS))
-        r = _trigger(rng, b, vals, tk)
+        r = _trigger(rng, b, c, vals, tk, ports)
         if r is None:
             continue
-        vs = _payload(rng, b, c, vals, r[0], pk)
+        vs = _payload(rng, b, c, vals, r[0], pk, ports)
         if vs is None:
             continue
         tc = b.done()
+        if not ports and tc.n - c.n - len(b.regs) > MAX_GATES:
+            continue
         info = Info(tk, pk, r[0], [tuple(x) for x in b.regs], b.pins, r[1], r[2], vs)
         if observable(tc, info, rng):
             return tc, info
@@ -367,5 +429,5 @@ def add_benign(rng, c, vals=None, kind=None):
             return c
         for o in _word(rng, outs, int(rng.integers(2, max(3, len(outs) // 2 + 1)))):
             new = b.all_([o, rst])
-            b.outputs = [new if x == o else x for x in b.outputs]
+            b.output(o, new)
     return b.done()
