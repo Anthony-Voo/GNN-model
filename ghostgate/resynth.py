@@ -31,11 +31,26 @@ def available():
     return shutil.which("yosys") is not None
 
 
+def _unread(c, outs):
+    """Registers that influence no output of the circuit. In the full design something reads them (or, in a
+    window, something outside it did); synthesis would delete them, ordinary counters first of all."""
+    d, seen = dict(c.regs), set()
+    q = list(outs)
+    while q:
+        u = q.pop()
+        if u not in seen:
+            seen.add(u)
+            q += list(c.fanins[u]) + ([d[u]] if u in d else [])
+    return [a for a in d if a not in seen]
+
+
 def verilog(c):
     q, dn = {a for a, _ in c.regs}, {d for _, d in c.regs}
     ins = [i for i in range(c.n) if c.types[i] == C.PI and i not in q]
     outs = [o for o in c.outputs if o not in dn] or [c.outputs[0]]
-    L = [f"module top({','.join(['clk'] + [f'n{i}' for i in ins] + [f'o{o}' for o in outs])});", "input clk;"]
+    keep = _unread(c, outs)
+    L = [f"module top({','.join(['clk'] + [f'n{i}' for i in ins] + [f'o{o}' for o in outs] + [f'k{r}' for r in keep])});",
+         "input clk;"] + [f"output k{r}; assign k{r}=n{r};" for r in keep]
     L += [f"input n{i};" for i in ins] + [f"output o{o}; assign o{o}=n{o};" for o in outs]
     for i in range(c.n):
         t, f = c.types[i], c.fanins[i]
@@ -62,7 +77,7 @@ def _read(path, c):
         return node[b]
 
     for name, p in m["ports"].items():
-        if name != "clk":
+        if name != "clk" and name[0] != "k":      # k*: only there to keep unread registers
             (outs.append(p["bits"][0]) if p["direction"] == "output" else origin.__setitem__(net(p["bits"][0]), int(name[1:])))
     names = {}
     for name, info in m["netnames"].items():
