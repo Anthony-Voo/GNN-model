@@ -15,8 +15,12 @@ primary input and its next-state net D is an extra output.
             write    a wide word (8-32 bits) takes one secret value, once or several times in a row, optionally
                      followed by a second pattern: "two writes of 0xA5A5_5A5A to CTRL, then a read"
             pin      an extra input (only with ports=True)
+            hidden   no new register at all: 2-4 registers the design already has are driven into a combination
+                     of values not seen in 16,384 simulated cycles, like an extra state in an existing state machine.
+                     Not in the default mix: ask for it by name
   payloads  flip     invert one net                    force    hold 1-8 nets at 0 or 1
             scramble XOR a word with a constant        swap     replace a word with other nets
+            stuck    (hidden only) the registers stay in that state for good: a deadlock
             leak     put internal nets on existing outputs (with ports=True also: copy a word into new
                      registers, or gate it onto new outputs)
 
@@ -35,10 +39,11 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .circuit import AND, BUF, NAND, NOR, NOT, OR, PI, XNOR, XOR, Circuit, fanout_cone, simulate, victim_candidates
-from .registers import PIN, REG
+from .registers import PIN, REG, history
 
 TRIGGERS = ("counter", "event", "fsm", "flag", "write")      # what the rules allow
 ALL_TRIGGERS = TRIGGERS + ("pin",)
+HIDDEN = "hidden"
 MAX_GATES = 250
 PAYLOADS = ("flip", "force", "scramble", "swap", "leak")
 BENIGN = ("counter", "timeout", "fsm", "capture", "reset")
@@ -183,6 +188,47 @@ def _pattern(rng, vals, lo, hi, max_rate, tries=30):
         if (vals[nets] == bits[:, None]).all(0).mean() <= max_rate:
             return [int(n) for n in nets], [bool(b) for b in bits]
     return None
+
+
+def _unused_state(rng, c, tries=20):
+    """2-4 registers and values they never held together in 256 runs of 64 cycles from reset, although
+    each of them does change -> ([(Q, D)], bits), or None."""
+    if not c.regs or len(c.regs) < 2:
+        return None
+    seen = []
+    for _ in range(4):
+        history(c, rng, watch=seen)
+    seen = np.array(seen)                               # [cycle, register], 64 runs per word
+    on = np.unpackbits(seen.view(np.uint8).reshape(*seen.shape, 8), axis=2).transpose(1, 0, 2).reshape(seen.shape[1], -1)
+    alive = np.flatnonzero((on.any(1)) & (~on.all(1)))
+    if len(alive) < 2:
+        return None
+    for _ in range(tries):
+        k = min(int(rng.integers(2, 5)), len(alive))
+        s = int(rng.integers(len(alive) - k + 1))
+        pick = alive[s:s + k]                           # neighbours: usually bits of one state register
+        code = (on[pick] << np.arange(k)[:, None]).sum(0)
+        free = np.setdiff1d(np.arange(1 << k), code)
+        if len(free):
+            v = int(rng.choice(free))
+            regs = [c.regs[i] for i in pick]
+            if len({d for _, d in regs}) == k:
+                return regs, [bool(v >> i & 1) for i in range(k)]
+    return None
+
+
+def _hidden(rng, b, c, vals):
+    """Trigger built into registers the design already has -> (trigger net, fire values, idle values) or None"""
+    st, pat = _unused_state(rng, c), _pattern(rng, vals, 3, 16, MAX_PATTERN_RATE)
+    if st is None or pat is None:
+        return None
+    regs, bits = st
+    t, enter = b.match([q for q, _ in regs], bits), b.match(*pat)
+    go = b.any_([t, enter]) if rng.random() < 0.7 else enter   # stay there, or pass through for one cycle
+    for (_, d), bit in zip(regs, bits):                        # only the registers see the new next state
+        b.output(d, b.any_([d, go]) if bit else b.all_([d, b.inv(go)]))
+    fire = {q: x for (q, _), x in zip(regs, bits)}
+    return t, fire, fire | {regs[0][0]: not bits[0]}, go != enter
 
 
 def _word(rng, pool, k):
@@ -348,6 +394,7 @@ def observable(tc, info, rng, n_vectors=1024, share=0.01):
     if not on[info.node].all() or off[info.node].any():
         return False
     own = {d for q, d in info.regs if q in info.fire}
+    own |= {d for q, d in tc.regs or () if q in info.fire}
     outs = [o for o in tc.outputs if o not in own]
     return bool((on[outs] != off[outs]).any(0).mean() >= share)
 
@@ -361,8 +408,15 @@ def insert(rng, c, vals=None, trigger=None, payload=None, tries=20, ports=False)
         b = _Build(rng, c, 1)
         tk = trigger or str(rng.choice(ALL_TRIGGERS if ports else TRIGGERS))
         pk = payload or str(rng.choice(PAYLOADS))
-        r = _trigger(rng, b, c, vals, tk, ports)
+        r = _hidden(rng, b, c, vals) if tk == HIDDEN else _trigger(rng, b, c, vals, tk, ports)
         if r is None:
+            continue
+        if tk == HIDDEN and r[3] and (payload == "stuck" or payload is None and rng.random() < 0.3):
+            tc = b.done()                                      # being stuck there is the whole attack
+            if tc.n - c.n <= MAX_GATES:
+                return tc, Info(tk, "stuck", r[0], [], [], r[1], r[2], [q for q in r[1]])
+            continue
+        if payload == "stuck":
             continue
         vs = _payload(rng, b, c, vals, r[0], pk, ports)
         if vs is None:

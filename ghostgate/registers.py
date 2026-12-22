@@ -72,10 +72,11 @@ def _levels(c):
     return [(t, np.array(us), np.array([c.fanins[u] for u in us]).T) for (_, t, _), us in sorted(groups.items())]
 
 
-def history(c, rng, cycles=CYCLES):
+def history(c, rng, cycles=CYCLES, watch=None):
     """64 random runs of `cycles` clock cycles from the all-zero state -> (P(1), toggle rate) per node.
     An input either changes at random or, in half of the runs, mostly holds its value, as resets, enables
-    and mode pins do; otherwise a random reset would keep clearing every counter."""
+    and mode pins do; otherwise a random reset would keep clearing every counter.
+    watch: a list; the packed register values of every cycle are appended to it, in the order of c.regs."""
     groups = _levels(c)
     pis = np.array([i for i in range(c.n) if c.types[i] == C.PI or not c.fanins[i]], np.int64)
     qs = np.array([q for q, _ in c.regs], np.int64)
@@ -97,6 +98,8 @@ def history(c, rng, cycles=CYCLES):
             else:
                 r = np.bitwise_xor.reduce(v[fi], 0)
             v[us] = r ^ _ALL if ty in (C.NOT, C.NAND, C.NOR, C.XNOR) else r
+        if watch is not None:
+            watch.append(v[qs].copy())
         ones += _popcount(v)
         if t:
             flips += _popcount(v ^ prev)

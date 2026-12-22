@@ -124,6 +124,48 @@ def test_write_trigger_fires_on_its_value_and_not_before():
     assert quiet >= 15  # only the 8-bit ones may be hit by chance
 
 
+def stateful_host(seed):
+    """A random circuit with an ordinary state machine and counter, registers known."""
+    from ghostgate import registers as RG
+    rng = np.random.default_rng(seed)
+    c = RG.invent(host(seed, 500), rng)
+    return S.add_benign(rng, S.add_benign(rng, c, kind="fsm"), kind="counter")
+
+
+def test_hidden_trojans_add_no_register_and_stay_out_of_normal_use():
+    from ghostgate import registers as RG
+    made = stuck = 0
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        c = stateful_host(seed)
+        r = S.insert(rng, c, trigger=S.HIDDEN)
+        if r is None:
+            continue
+        tc, info = r
+        made += 1
+        stuck += info.payload == "stuck"
+        tc.topo_order()
+        assert not any(tc.types[i] == C.PI for i in range(c.n, tc.n)), "added a register or pin"
+        assert len(tc.regs) == len(c.regs) and [q for q, _ in tc.regs] == [q for q, _ in c.regs]
+        assert all(tc.labels[c.n:]) and tc.labels[:c.n] == [0] * c.n and tc.n - c.n <= S.MAX_GATES
+        assert info.fire.keys() <= {q for q, _ in c.regs}
+        # the clean design never shows the hidden state ...
+        w = []
+        RG.history(c, np.random.default_rng(seed + 999), watch=w)
+        w, pos = np.array(w), {q: i for i, (q, _) in enumerate(c.regs)}
+        hit = np.full(w.shape[0], RG._ALL)
+        for q, x in info.fire.items():
+            hit &= w[:, pos[q]] if x else ~w[:, pos[q]]
+        assert np.bitwise_count(hit).sum() <= 4
+        # ... and a deadlock really holds: from that state, the next state is the same
+        if info.payload == "stuck":
+            inp = {i: rng.random(256) < 0.5 for i in range(tc.n) if tc.types[i] == C.PI}
+            inp.update({q: np.full(256, x) for q, x in info.fire.items()})
+            v, d = C.simulate(tc, 256, inputs=inp), dict(tc.regs)
+            assert all((v[d[q]] == x).all() for q, x in info.fire.items())
+    assert made >= 30 and stuck >= 3, (made, stuck)
+
+
 def test_benign_logic_is_never_labelled():
     for k in S.BENIGN:
         for seed in range(10):
