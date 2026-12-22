@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from . import circuit as C
 from . import realdesigns as RD
+from . import seqtrojan as SEQ
 from .crossplay import CrossPlay, discover
 from .gitsync import GitSync
 from .models import Attacker, Detector
@@ -128,6 +129,22 @@ def baseline_samples(rng, level, n_clean, n_rand, n_stealth, n_camo=0):
             if r:
                 out.append(graph(*r))
                 n -= 1
+    return out
+
+
+def seq_samples(rng, level, n):
+    """n register / pin trojans + n clean circuits. Half of both also hold ordinary counters, state
+    machines and capture registers, so those parts alone are never a sign of a trojan."""
+    out = []
+    for i in range(2 * n):
+        r = None
+        while r is None:
+            c = clean_circuit(rng, level)
+            if rng.random() < 0.5:
+                for _ in range(int(rng.integers(1, 4))):
+                    c = SEQ.add_benign(rng, c)
+            r = SEQ.insert(rng, c) if i < n else (c, None)
+        out.append(graph(r[0], C.simulate(r[0], rng=rng)))
     return out
 
 
@@ -405,6 +422,9 @@ def main(argv=None, make_detector=None, add_args=None, default_run_dir="runs/def
                          "(default: designs/ in the self-testing-model repo; '' to turn off)")
     ap.add_argument("--real-frac", type=float, default=0.3,
                     help="share of training circuits that are windows of real designs (the exam stays synthetic)")
+    ap.add_argument("--seq-n", type=int, default=0,
+                    help="register / pin trojans added to every detector batch, with as many clean circuits (0 = off; "
+                         "see ghostgate.seqtrojan). The exam is unchanged; evals log `seq_trojans`")
     ap.add_argument("--real-holdout", default="csaw_c1,epfl_i2c,epfl_max",
                     help="comma-separated design-name prefixes never trained on, kept for real_eval")
     if add_args:
@@ -582,6 +602,8 @@ def main(argv=None, make_detector=None, add_args=None, default_run_dir="runs/def
         n_troj = len(data) + 12  # + 4 random, 4 stealthy, 4 camouflaged baseline trojans below
         # as many clean circuits as trojaned ones: otherwise "flag everything" is rewarded (false alarms)
         data += baseline_samples(rng, lvl, n_clean=n_troj, n_rand=4, n_stealth=4, n_camo=4)
+        if args.seq_n:
+            data += seq_samples(rng, lvl, args.seq_n)
         for _ in range(args.det_steps):
             b = collate(data)
             logit = det(b["x"], b["src"], b["dst"], b["batch"])
@@ -629,6 +651,10 @@ def main(argv=None, make_detector=None, add_args=None, default_run_dir="runs/def
                     m["crossplay_caught"] = crossplay_check(det, cp, lvl, st["thr"])
             if real_windows.get(lvl) or probes:  # monitor only: hardware it never trained on
                 m["real_eval"] = real_eval(det, st["thr"], real_windows.get(lvl), probes)
+            if args.seq_n:  # monitor only: register / pin trojans on fresh synthetic circuits
+                with synthetic_only():
+                    s = evaluate(det, seq_samples(np.random.default_rng(777), lvl, 40), thr=st["thr"])
+                m["seq_trojans"] = {k: round(s[k], 4) for k in ("tpr", "fpr", "auc", "node_f1")}
             score = m["bal_acc"] + m["node_f1"]
             key = str(lvl)
             improved = score > st["best"].get(key, -1)
