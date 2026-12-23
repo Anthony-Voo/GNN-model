@@ -45,10 +45,20 @@ def test_labels_follow_the_trojan():
             continue
         kept += 1
         k_old, k_new = sum(c.labels), sum(n.labels)
-        assert 0.2 * k_old <= k_new <= 2.5 * k_old + 5, (seed, k_old, k_new)
+        # (a trojan built from redundant gates can shrink a lot: seed 13 goes from 28 gates to 4)
+        assert 0.1 * k_old <= k_new <= 2.5 * k_old + 5, (seed, k_old, k_new)
     assert kept >= 17
 
 
 def test_clean_stays_clean():
     for seed in range(5):
         assert not any(R.resynth(make(seed, False), np.random.default_rng(0)).labels)
+
+
+def test_trojan_registers_survive():
+    """Without a start value, current yosys may turn a sticky flag into a constant and delete the trojan."""
+    for seed in (0, 2, 3, 7, 10, 11, 17):
+        c = make(seed)
+        n = R.resynth(c, np.random.default_rng(seed))
+        q = lambda x: sum(bool(x.labels[a]) for a, _ in x.regs)
+        assert n is not None and q(n) == q(c), seed

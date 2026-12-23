@@ -57,7 +57,7 @@ def verilog(c):
         if t != C.PI:
             e = f"n{f[0]}" if t in (C.BUF, C.NOT) else _OP[t].join(f"n{s}" for s in f)
             L.append(f"wire n{i}; assign n{i}={'~' if t in (C.NOT, C.NAND, C.NOR, C.XNOR) else ''}({e});")
-    L += [f"reg n{a}; always @(posedge clk) n{a}<=n{d};" for a, d in c.regs]
+    L += [f"reg n{a} = 0; always @(posedge clk) n{a}<=n{d};" for a, d in c.regs]  # start at 0, as after reset
     return "\n".join(L + ["endmodule"])
 
 
